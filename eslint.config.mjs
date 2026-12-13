@@ -17,6 +17,8 @@ export default tseslint.config(
       "coverage/**",
       "dist/**",
       "node_modules/**",
+      "frontend/dist/**",
+      "frontend/node_modules/**",
       "types/**",
       "*.env",
       "*.log",
@@ -27,7 +29,7 @@ export default tseslint.config(
   ...tseslint.configs.recommended,
   prettier,
   {
-    files: ["**/*.js"],
+    files: ["**/*.{js,cjs}"],
     languageOptions: {
       globals: {
         ...globals.node,
@@ -42,15 +44,17 @@ export default tseslint.config(
       },
     },
     rules: {
-      "@typescript-eslint/no-floating-promises": [
-        "error",
-        { ignoreIIFE: true, ignoreVoid: true },
-      ],
+      "@typescript-eslint/no-floating-promises": ["error", { ignoreIIFE: true, ignoreVoid: true }],
       "@typescript-eslint/no-inferrable-types": "off",
-      "@typescript-eslint/no-unused-vars": [
-        "error",
-        { argsIgnorePattern: "_", varsIgnorePattern: "_" },
-      ],
+      "@typescript-eslint/no-unused-vars": ["error", { argsIgnorePattern: "_", varsIgnorePattern: "_" }],
     },
-  }
+  },
+  {
+    files: ["frontend/**/*.ts", "frontend/**/*.tsx"],
+    languageOptions: {
+      parserOptions: {
+        project: "./frontend/tsconfig.json",
+      },
+    },
+  },
 );
