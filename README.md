@@ -147,7 +147,7 @@ npx hardhat verify --network sepolia <DEPLOYED_VEILCODE_ADDRESS>
 
 ## Demo
 
-**Live demo:** deployed through Vercel; the URL is not recorded here. **Current Sepolia contract:**
+**Live demo:** [VEILCODE on Vercel](https://veilcode-six.vercel.app/). **Current Sepolia contract:**
 `0x1e676E45C38dCE57ea1a7593fb731FE08847B199`. **Previous contract:** `0xd5389b924d6Be500a407Dcd3e097B2959922Fbc8` (old
 ten-attempt, two-feedback ABI; incompatible).
 
