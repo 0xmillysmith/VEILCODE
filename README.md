@@ -147,8 +147,9 @@ npx hardhat verify --network sepolia <DEPLOYED_VEILCODE_ADDRESS>
 
 ## Demo
 
-**Live demo:** not deployed yet. **Current Sepolia contract:** `0x1e676E45C38dCE57ea1a7593fb731FE08847B199`. **Previous
-contract:** `0xd5389b924d6Be500a407Dcd3e097B2959922Fbc8` (old ten-attempt, two-feedback ABI; incompatible).
+**Live demo:** deployed through Vercel; the URL is not recorded here. **Current Sepolia contract:**
+`0x1e676E45C38dCE57ea1a7593fb731FE08847B199`. **Previous contract:** `0xd5389b924d6Be500a407Dcd3e097B2959922Fbc8` (old
+ten-attempt, two-feedback ABI; incompatible).
 
 For Vercel, use the repository root as the project root, `npm run build:web` as the build command, and `frontend/dist`
 as the output directory. Set `VITE_VEILCODE_ADDRESS` to `0x1e676E45C38dCE57ea1a7593fb731FE08847B199` for Preview and
@@ -156,8 +157,8 @@ Production, then redeploy the frontend. The contract address is public configura
 
 ## Known limitations
 
-- The previous contract address is incompatible with this upgraded ABI. Source verification and live end-to-end FHE
-  gameplay for the new deployment are not yet confirmed.
+- The previous contract address is incompatible with this upgraded ABI. Sourcify confirms matching creation and runtime
+  bytecode for the new contract; live two-wallet FHE gameplay has not been independently tested.
 - The project is a testnet prototype, not an audited production game. FHE operations and Relayer responses can take time
   and may require retries.
 - The secret-validity boolean is public so the contract can enforce legal codes; it reveals neither symbol values nor
