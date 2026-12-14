@@ -10,7 +10,7 @@ symbols.
 
 > **Prototype status:** the upgraded contract is deployed to Sepolia and the encrypted game flow is tested against the
 > repository's FHEVM Hardhat mock. A live two-wallet match has also completed on Sepolia as a draw after both players
-> used five valid guesses. Private feedback values remain wallet-only and cannot be inspected from public chain state.
+> used five valid guesses; both players confirmed that feedback appeared only in their own browsers.
 
 ## Gameplay
 
@@ -158,8 +158,8 @@ Production, then redeploy the frontend. The contract address is public configura
 ## Known limitations
 
 - The previous contract address is incompatible with this upgraded ABI. Sourcify confirms matching creation and runtime
-  bytecode for the new contract. A live two-wallet draw is confirmed onchain, but private feedback rendering can only be
-  confirmed by the players in their own browsers.
+  bytecode for the new contract. The live draw is confirmed onchain; private feedback values themselves remain
+  confidential and are only confirmed by the players in their own browsers.
 - The project is a testnet prototype, not an audited production game. FHE operations and Relayer responses can take time
   and may require retries.
 - The secret-validity boolean is public so the contract can enforce legal codes; it reveals neither symbol values nor
