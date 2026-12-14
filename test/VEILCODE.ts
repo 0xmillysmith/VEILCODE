@@ -39,6 +39,15 @@ async function resolveGuess(contract: VEILCODE, matchId: bigint, player: Hardhat
   ).wait();
 }
 
+async function decryptFeedback(contract: VEILCODE, matchId: bigint, player: HardhatEthersSigner, attempt: number) {
+  const [exact, misplaced, wrong] = await contract.connect(player).getFeedback(matchId, player.address, attempt);
+  const address = await contract.getAddress();
+  const values = await Promise.all(
+    [exact, misplaced, wrong].map((handle) => fhevm.userDecryptEuint(FhevmType.euint8, handle, address, player)),
+  );
+  return { exact: values[0], misplaced: values[1], wrong: values[2] };
+}
+
 async function createReadyMatch(players: TestPlayers) {
   const factory = (await ethers.getContractFactory("VEILCODE")) as VEILCODE__factory;
   const contract = (await factory.deploy()) as VEILCODE;
@@ -114,14 +123,14 @@ describe("VEILCODE", function () {
     ).to.be.revertedWithCustomError(contract, "InvalidMatchState");
   });
 
-  it("alternates turns, caps each player at ten guesses, and completes a full match as a draw", async function () {
+  it("alternates turns, caps each player at five guesses, and completes a full match as a draw", async function () {
     const { contract, address, matchId } = await createReadyMatch(players);
     const guesses = [
       { player: players.alice, code: [0, 1, 2, 4] },
       { player: players.bob, code: [4, 5, 0, 1] },
     ] as const;
 
-    for (let turn = 0; turn < 20; turn++) {
+    for (let turn = 0; turn < 10; turn++) {
       const { player, code } = guesses[turn % guesses.length];
       const encrypted = await encryptCode(address, player, [...code]);
       await (await contract.connect(player).submitGuess(matchId, encrypted.handles, encrypted.inputProof)).wait();
@@ -131,16 +140,20 @@ describe("VEILCODE", function () {
     const game = await contract.getMatch(matchId);
     expect(game.status).to.equal(2n);
     expect(game.winner).to.equal(ethers.ZeroAddress);
-    expect(game.attemptsA).to.equal(10n);
-    expect(game.attemptsB).to.equal(10n);
+    expect(game.attemptsA).to.equal(5n);
+    expect(game.attemptsB).to.equal(5n);
 
     const extraGuess = await encryptCode(address, players.alice, [0, 1, 2, 4]);
     await expect(
       contract.connect(players.alice).submitGuess(matchId, extraGuess.handles, extraGuess.inputProof),
     ).to.be.revertedWithCustomError(contract, "InvalidMatchState");
+    const opponentExtraGuess = await encryptCode(address, players.bob, [4, 5, 0, 1]);
+    await expect(
+      contract.connect(players.bob).submitGuess(matchId, opponentExtraGuess.handles, opponentExtraGuess.inputProof),
+    ).to.be.revertedWithCustomError(contract, "InvalidMatchState");
   });
 
-  it("keeps feedback private while returning encrypted exact and misplaced counts", async function () {
+  it("returns all three encrypted feedback values privately to the guessing player", async function () {
     const { contract, address, matchId } = await createReadyMatch(players);
     expect((await contract.getMatch(matchId)).status).to.equal(1n);
     expect((await contract.getMatch(matchId)).currentTurn).to.equal(players.alice.address);
@@ -167,23 +180,49 @@ describe("VEILCODE", function () {
         .verifyGuess(matchId, result.abiEncodedClearValues, result.decryptionProof)
     ).wait();
 
-    const [exact, wrong] = await contract.getFeedback(matchId, players.alice.address, 0);
+    const [exact, misplaced, wrong] = await contract
+      .connect(players.alice)
+      .getFeedback(matchId, players.alice.address, 0);
     expect(await fhevm.userDecryptEuint(FhevmType.euint8, exact, address, players.alice)).to.equal(1n);
-    expect(await fhevm.userDecryptEuint(FhevmType.euint8, wrong, address, players.alice)).to.equal(2n);
+    expect(await fhevm.userDecryptEuint(FhevmType.euint8, misplaced, address, players.alice)).to.equal(2n);
+    expect(await fhevm.userDecryptEuint(FhevmType.euint8, wrong, address, players.alice)).to.equal(1n);
 
-    let opponentDecryptFailed = false;
-    try {
-      await fhevm.userDecryptEuint(FhevmType.euint8, exact, address, players.bob);
-    } catch {
-      opponentDecryptFailed = true;
+    for (const handle of [exact, misplaced, wrong]) {
+      let opponentDecryptFailed = false;
+      try {
+        await fhevm.userDecryptEuint(FhevmType.euint8, handle, address, players.bob);
+      } catch {
+        opponentDecryptFailed = true;
+      }
+      expect(opponentDecryptFailed).to.equal(true);
     }
-    expect(opponentDecryptFailed).to.equal(true);
 
     await expect(
       contract.connect(players.bob).getFeedback(matchId, players.alice.address, 0),
     ).to.be.revertedWithCustomError(contract, "InvalidMatchState");
+    await expect(
+      contract.connect(players.outsider).getFeedback(matchId, players.alice.address, 0),
+    ).to.be.revertedWithCustomError(contract, "NotParticipant");
     expect((await contract.getMatch(matchId)).currentTurn).to.equal(players.bob.address);
     expect((await contract.getMatch(matchId)).attemptsA).to.equal(1n);
+  });
+
+  it("computes four misplaced symbols and the maximum possible two wrong symbols", async function () {
+    const cases = [
+      { guess: [4, 3, 2, 5], expected: { exact: 0n, misplaced: 4n, wrong: 0n } },
+      { guess: [0, 1, 5, 4], expected: { exact: 0n, misplaced: 2n, wrong: 2n } },
+    ] as const;
+
+    for (const testCase of cases) {
+      const { contract, address, matchId } = await createReadyMatch(players);
+      const encryptedGuess = await encryptCode(address, players.alice, [...testCase.guess]);
+      await (
+        await contract.connect(players.alice).submitGuess(matchId, encryptedGuess.handles, encryptedGuess.inputProof)
+      ).wait();
+      await resolveGuess(contract, matchId, players.alice);
+
+      expect(await decryptFeedback(contract, matchId, players.alice, 0)).to.deep.equal(testCase.expected);
+    }
   });
 
   it("verifies the winner publicly without revealing either secret", async function () {
@@ -204,6 +243,11 @@ describe("VEILCODE", function () {
     expect(game.status).to.equal(2n);
     expect(game.winner).to.equal(players.alice.address);
     expect(game.attemptsA).to.equal(1n);
+    expect(await decryptFeedback(contract, matchId, players.alice, 0)).to.deep.equal({
+      exact: 4n,
+      misplaced: 0n,
+      wrong: 0n,
+    });
     await expect(
       contract.connect(players.bob).submitGuess(matchId, encryptedGuess.handles, encryptedGuess.inputProof),
     ).to.be.revertedWithCustomError(contract, "InvalidMatchState");

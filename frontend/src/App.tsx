@@ -11,10 +11,12 @@ import {
 import { decodeEventLog, isAddress, type Address, type Hex } from "viem";
 import { sepolia } from "viem/chains";
 import { gameAbi } from "./abi";
-import { decryptFeedback, decryptPublic, encryptCode } from "./fhe";
+import { GameAudio, type GameSound } from "./audio";
+import { clearUserDecryptSession, decryptFeedback, decryptPublic, encryptCode } from "./fhe";
 
 const SYMBOLS = ["◈", "⬡", "△", "✦", "◉", "✧"];
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
+const MAX_GUESSES = 5;
 const envAddress = import.meta.env.VITE_VEILCODE_ADDRESS;
 const contractAddress = envAddress && isAddress(envAddress) ? envAddress : undefined;
 
@@ -34,6 +36,7 @@ type GuessRow = {
   guess: number[];
   attempt: number;
   exact?: number;
+  misplaced?: number;
   wrong?: number;
 };
 
@@ -42,26 +45,19 @@ type Room = {
   creator: Address;
 };
 
+type CompletedMatchRecord = {
+  matchId: string;
+  playerA: Address;
+  playerB: Address;
+  winner: Address;
+  attemptsA: number;
+  attemptsB: number;
+  durationSeconds: number;
+  completedAt: number;
+};
+
 function shortAddress(address?: string) {
   return address ? `${address.slice(0, 6)}…${address.slice(-4)}` : "Not connected";
-}
-
-function playTurnAlert(context: AudioContext) {
-  const start = context.currentTime;
-  [660, 880].forEach((frequency, index) => {
-    const oscillator = context.createOscillator();
-    const volume = context.createGain();
-    const noteStart = start + index * 0.16;
-    oscillator.type = "sine";
-    oscillator.frequency.value = frequency;
-    volume.gain.setValueAtTime(0.0001, noteStart);
-    volume.gain.exponentialRampToValueAtTime(0.12, noteStart + 0.025);
-    volume.gain.exponentialRampToValueAtTime(0.0001, noteStart + 0.32);
-    oscillator.connect(volume);
-    volume.connect(context.destination);
-    oscillator.start(noteStart);
-    oscillator.stop(noteStart + 0.34);
-  });
 }
 
 function getHistoryKey(matchId: bigint, address: Address) {
@@ -82,6 +78,51 @@ function loadHistory(matchId: bigint | null, address?: Address): GuessRow[] {
   }
 }
 
+function getCompletedMatchesKey(address: Address) {
+  return `veilcode:completed:${address.toLowerCase()}`;
+}
+
+function loadCompletedMatches(address?: Address): CompletedMatchRecord[] {
+  if (!address) return [];
+  const saved = localStorage.getItem(getCompletedMatchesKey(address));
+  if (!saved) return [];
+  try {
+    const data: unknown = JSON.parse(saved);
+    if (!Array.isArray(data)) throw new Error("Stored completed-match history is malformed.");
+    return data.filter((entry): entry is CompletedMatchRecord => {
+      if (typeof entry !== "object" || entry === null) return false;
+      const record = entry as Record<string, unknown>;
+      return (
+        typeof record.matchId === "string" &&
+        /^\d+$/.test(record.matchId) &&
+        typeof record.playerA === "string" &&
+        isAddress(record.playerA) &&
+        typeof record.playerB === "string" &&
+        isAddress(record.playerB) &&
+        typeof record.winner === "string" &&
+        isAddress(record.winner) &&
+        typeof record.attemptsA === "number" &&
+        Number.isInteger(record.attemptsA) &&
+        record.attemptsA >= 0 &&
+        record.attemptsA <= MAX_GUESSES &&
+        typeof record.attemptsB === "number" &&
+        Number.isInteger(record.attemptsB) &&
+        record.attemptsB >= 0 &&
+        record.attemptsB <= MAX_GUESSES &&
+        typeof record.durationSeconds === "number" &&
+        Number.isFinite(record.durationSeconds) &&
+        record.durationSeconds >= 0 &&
+        typeof record.completedAt === "number" &&
+        Number.isFinite(record.completedAt) &&
+        record.completedAt > 0
+      );
+    });
+  } catch (error) {
+    console.error("Could not read completed-match history.", error);
+    return [];
+  }
+}
+
 export default function App() {
   const { address: walletAddress, isConnected } = useAccount();
   const chainId = useChainId();
@@ -98,14 +139,27 @@ export default function App() {
   const [guess, setGuess] = useState<number[]>([]);
   const [history, setHistory] = useState<GuessRow[]>([]);
   const [rooms, setRooms] = useState<Room[]>([]);
+  const [completedMatches, setCompletedMatches] = useState<CompletedMatchRecord[]>(() =>
+    loadCompletedMatches(walletAddress),
+  );
   const [lastMatchId, setLastMatchId] = useState("");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [pendingGuess, setPendingGuess] = useState(false);
-  const [soundEnabled, setSoundEnabled] = useState(() => localStorage.getItem("veilcode:turn-sound") !== "off");
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const observedTurnRef = useRef<{ matchId: bigint; currentTurn: Address; status: number } | null>(null);
+  const [soundEnabled, setSoundEnabled] = useState(() => localStorage.getItem("veilcode:sfx") !== "off");
+  const [musicEnabled, setMusicEnabled] = useState(() => localStorage.getItem("veilcode:music") === "on");
+  const [musicVolume, setMusicVolume] = useState(() => {
+    const saved = Number(localStorage.getItem("veilcode:music-volume"));
+    return Number.isFinite(saved) && saved >= 0 && saved <= 1 ? saved : 0.18;
+  });
+  const [turnNotice, setTurnNotice] = useState<{ id: number; kind: "your" | "opponent" } | null>(null);
+  const audioRef = useRef<GameAudio | null>(null);
+  if (!audioRef.current) audioRef.current = new GameAudio();
+  const audio = audioRef.current;
+  const observedTurnRef = useRef<{ matchId: bigint; currentTurn: Address } | null>(null);
+  const observedResultRef = useRef<{ matchId: bigint; status: number } | null>(null);
+  const turnNoticeIdRef = useRef(0);
 
   const readyForNetwork = isConnected && chainId === sepolia.id;
   const isParticipant = Boolean(
@@ -118,55 +172,115 @@ export default function App() {
   const missingContract = !contractAddress;
 
   useEffect(() => {
-    if (!matchId || !match || !walletAddress) return;
-    const previous = observedTurnRef.current;
-    const turnStarted =
-      previous?.matchId === matchId &&
-      (previous.currentTurn !== match.currentTurn || (previous.status !== 1 && match.status === 1));
-    if (
-      previous &&
-      turnStarted &&
-      soundEnabled &&
-      match.status === 1 &&
-      match.currentTurn === walletAddress &&
-      (previous.currentTurn !== walletAddress || previous.status !== 1)
-    ) {
-      const context = audioContextRef.current;
-      if (context && context.state !== "closed") {
-        void context
-          .resume()
-          .then(() => playTurnAlert(context))
-          .catch((cause: unknown) => console.warn("Could not play the turn alert sound.", cause));
-      }
-    }
-    observedTurnRef.current = { matchId, currentTurn: match.currentTurn, status: match.status };
-  }, [matchId, match, walletAddress, soundEnabled]);
+    audio.setEffectsEnabled(soundEnabled);
+  }, [audio, soundEnabled]);
 
   useEffect(() => {
-    if (!soundEnabled || typeof window.AudioContext === "undefined") return;
     const unlockAudio = () => {
-      const context = audioContextRef.current ?? new window.AudioContext();
-      audioContextRef.current = context;
-      if (context.state === "suspended") void context.resume().catch(() => {});
-    };
-    window.addEventListener("pointerdown", unlockAudio, { once: true });
-    window.addEventListener("keydown", unlockAudio, { once: true });
-    return () => {
+      if (!soundEnabled && !musicEnabled) return;
+      void audio
+        .unlock()
+        .then(() => (musicEnabled ? audio.setMusicEnabled(true) : undefined))
+        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "Audio could not start."));
       window.removeEventListener("pointerdown", unlockAudio);
       window.removeEventListener("keydown", unlockAudio);
     };
-  }, [soundEnabled]);
+    const updateVisibility = () => audio.setPageVisible(!document.hidden);
+    window.addEventListener("pointerdown", unlockAudio);
+    window.addEventListener("keydown", unlockAudio);
+    document.addEventListener("visibilitychange", updateVisibility);
+    return () => {
+      window.removeEventListener("pointerdown", unlockAudio);
+      window.removeEventListener("keydown", unlockAudio);
+      document.removeEventListener("visibilitychange", updateVisibility);
+    };
+  }, [audio, musicEnabled, soundEnabled]);
 
-  const toggleTurnSound = () => {
+  useEffect(() => () => audio.dispose(), [audio]);
+
+  useEffect(() => {
+    clearUserDecryptSession();
+    return () => clearUserDecryptSession();
+  }, [walletAddress, chainId, contractAddress]);
+
+  useEffect(() => {
+    if (!matchId || !match) return;
+    const previous = observedTurnRef.current;
+    if (previous?.matchId === matchId && previous.currentTurn !== match.currentTurn && match.status === 1) {
+      const isYourTurn = Boolean(walletAddress && match.currentTurn === walletAddress);
+      if (isParticipant) {
+        setTurnNotice({ id: ++turnNoticeIdRef.current, kind: isYourTurn ? "your" : "opponent" });
+        audio.play(isYourTurn ? "your-turn" : "opponent-turn");
+      }
+    } else if (previous && previous.matchId !== matchId) {
+      setTurnNotice(null);
+    }
+    observedTurnRef.current = { matchId, currentTurn: match.currentTurn };
+  }, [audio, isParticipant, match?.currentTurn, match?.status, matchId, walletAddress]);
+
+  useEffect(() => {
+    if (!turnNotice) return;
+    const timer = window.setTimeout(() => setTurnNotice(null), 3_000);
+    return () => window.clearTimeout(timer);
+  }, [turnNotice]);
+
+  useEffect(() => {
+    if (!matchId || !match) return;
+    const previous = observedResultRef.current;
+    if (previous?.matchId === matchId && previous.status !== 2 && match.status === 2 && isParticipant) {
+      audio.play(match.winner === ZERO_ADDRESS ? "draw" : match.winner === walletAddress ? "win" : "lose");
+    }
+    if (match.status === 2 && isParticipant && walletAddress) {
+      const record: CompletedMatchRecord = {
+        matchId: matchId.toString(),
+        playerA: match.playerA,
+        playerB: match.playerB,
+        winner: match.winner,
+        attemptsA: match.attemptsA,
+        attemptsB: match.attemptsB,
+        durationSeconds: Math.max(0, Number(match.completedAt - match.createdAt)),
+        completedAt: Number(match.completedAt),
+      };
+      setCompletedMatches((current) => {
+        if (current.some((item) => item.matchId === record.matchId)) return current;
+        const next = [record, ...current].slice(0, 20);
+        localStorage.setItem(getCompletedMatchesKey(walletAddress), JSON.stringify(next));
+        return next;
+      });
+    }
+    observedResultRef.current = { matchId, status: match.status };
+  }, [audio, isParticipant, match, matchId, walletAddress]);
+
+  const toggleEffects = () => {
     const enabled = !soundEnabled;
     setSoundEnabled(enabled);
-    localStorage.setItem("veilcode:turn-sound", enabled ? "on" : "off");
-    if (enabled && typeof window.AudioContext !== "undefined") {
-      const context = audioContextRef.current ?? new window.AudioContext();
-      audioContextRef.current = context;
-      if (context.state === "suspended") void context.resume().catch(() => {});
+    localStorage.setItem("veilcode:sfx", enabled ? "on" : "off");
+    audio.setEffectsEnabled(enabled);
+    if (enabled) {
+      void audio
+        .unlock()
+        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : "Sound effects could not start."));
     }
   };
+
+  const toggleMusic = () => {
+    const enabled = !musicEnabled;
+    setMusicEnabled(enabled);
+    localStorage.setItem("veilcode:music", enabled ? "on" : "off");
+    void audio
+      .setMusicEnabled(enabled)
+      .catch((cause: unknown) =>
+        setError(cause instanceof Error ? cause.message : "Background music could not start."),
+      );
+  };
+
+  const changeMusicVolume = (volume: number) => {
+    setMusicVolume(volume);
+    localStorage.setItem("veilcode:music-volume", String(volume));
+    audio.setMusicVolume(volume);
+  };
+
+  const playSound = (sound: GameSound, symbolIndex?: number) => audio.play(sound, symbolIndex);
 
   const refreshMatch = useCallback(
     async (id: bigint) => {
@@ -231,6 +345,10 @@ export default function App() {
   useEffect(() => {
     setLastMatchId(localStorage.getItem("veilcode:last-match") ?? "");
   }, []);
+
+  useEffect(() => {
+    setCompletedMatches(loadCompletedMatches(walletAddress));
+  }, [walletAddress]);
 
   useEffect(() => {
     if (!publicClient || !contractAddress) return;
@@ -346,12 +464,22 @@ export default function App() {
     }
   };
 
+  const openCompletedMatch = async (id: string) => {
+    try {
+      await refreshMatch(BigInt(id));
+      setError("");
+      setNotice("");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not reopen this completed match.");
+    }
+  };
+
   const recoverPrivateFeedback = async () => {
     if (!contractAddress || !publicClient || !matchId || !walletAddress) return;
     setError("");
     try {
       const attempt = history.length;
-      const [exactHandle, wrongHandle] = await publicClient.readContract({
+      const [exactHandle, misplacedHandle, wrongHandle] = await publicClient.readContract({
         address: contractAddress,
         abi: gameAbi,
         functionName: "getFeedback",
@@ -359,12 +487,13 @@ export default function App() {
         account: walletAddress,
       });
       setBusy("Decrypting your private feedback");
-      const feedback = await decryptFeedback(contractAddress, walletAddress, exactHandle, wrongHandle);
+      const feedback = await decryptFeedback(contractAddress, walletAddress, exactHandle, misplacedHandle, wrongHandle);
       const pendingKey = `veilcode:pending:${matchId}:${walletAddress.toLowerCase()}`;
       const saved = localStorage.getItem(pendingKey);
       const pendingCode: number[] = saved ? (JSON.parse(saved) as number[]) : [];
       storeGuess({ guess: pendingCode, attempt, ...feedback });
       localStorage.removeItem(pendingKey);
+      playSound("feedback");
       setNotice("Private feedback decrypted for your wallet.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Private feedback could not be decrypted.");
@@ -405,7 +534,9 @@ export default function App() {
     setNotice("");
     try {
       setBusy("Encrypting your secret in this browser");
+      playSound("lock");
       const encrypted = await encryptCode(contractAddress, walletAddress, secret);
+      playSound("encrypted");
       setBusy("Submitting encrypted secret");
       const hash = await writeContractAsync({
         address: contractAddress,
@@ -455,7 +586,7 @@ export default function App() {
       if (!valid) {
         setNotice("Invalid code format. No attempt was used.");
       } else {
-        const [exactHandle, wrongHandle] = await publicClient.readContract({
+        const [exactHandle, misplacedHandle, wrongHandle] = await publicClient.readContract({
           address: contractAddress,
           abi: gameAbi,
           functionName: "getFeedback",
@@ -463,7 +594,13 @@ export default function App() {
           account: walletAddress,
         });
         setBusy("Decrypting your private feedback");
-        const feedback = await decryptFeedback(contractAddress, walletAddress, exactHandle, wrongHandle);
+        const feedback = await decryptFeedback(
+          contractAddress,
+          walletAddress,
+          exactHandle,
+          misplacedHandle,
+          wrongHandle,
+        );
         const savedGuess =
           guess.length === 4
             ? guess
@@ -472,6 +609,7 @@ export default function App() {
               ) as number[]);
         const row = { guess: savedGuess, attempt: nextAttempt, ...feedback };
         storeGuess(row);
+        playSound("feedback");
         localStorage.removeItem(`veilcode:pending:${matchId}:${walletAddress.toLowerCase()}`);
         setGuess([]);
         setNotice(solved ? "Code cracked. Match complete." : "Feedback decrypted privately for your wallet.");
@@ -490,7 +628,9 @@ export default function App() {
     setNotice("");
     try {
       setBusy("Encrypting your guess in this browser");
+      playSound("lock");
       const encrypted = await encryptCode(contractAddress, walletAddress, guess);
+      playSound("encrypted");
       setBusy("Submitting encrypted guess");
       const hash = await writeContractAsync({
         address: contractAddress,
@@ -543,16 +683,39 @@ export default function App() {
           </span>
         </button>
         <div className="topbar-right">
-          <button
-            className={`sound-toggle ${soundEnabled ? "" : "sound-toggle-muted"}`}
-            onClick={toggleTurnSound}
-            aria-label={soundEnabled ? "Mute turn alert sound" : "Enable turn alert sound"}
-            title={soundEnabled ? "Mute turn alert sound" : "Enable turn alert sound"}
-            aria-pressed={soundEnabled}
-          >
-            <span aria-hidden="true">{soundEnabled ? "♫" : "♪"}</span>
-            <span className="sound-toggle-label">SOUND {soundEnabled ? "ON" : "OFF"}</span>
-          </button>
+          <div className="audio-controls" aria-label="Audio settings">
+            <button
+              className={`audio-toggle ${musicEnabled ? "audio-toggle-active" : ""}`}
+              onClick={toggleMusic}
+              aria-label={musicEnabled ? "Turn background music off" : "Turn background music on"}
+              aria-pressed={musicEnabled}
+              title={musicEnabled ? "Music on" : "Music off"}
+            >
+              <span aria-hidden="true">♫</span>
+              <span className="audio-control-label">MUSIC</span>
+            </button>
+            <input
+              className="music-volume"
+              type="range"
+              min="0"
+              max="1"
+              step="0.01"
+              value={musicVolume}
+              onChange={(event) => changeMusicVolume(Number(event.target.value))}
+              aria-label="Background music volume"
+              disabled={!musicEnabled}
+            />
+            <button
+              className={`audio-toggle ${soundEnabled ? "audio-toggle-active" : ""}`}
+              onClick={toggleEffects}
+              aria-label={soundEnabled ? "Turn sound effects off" : "Turn sound effects on"}
+              aria-pressed={soundEnabled}
+              title={soundEnabled ? "Sound effects on" : "Sound effects off"}
+            >
+              <span aria-hidden="true">{soundEnabled ? "◖" : "◗"}</span>
+              <span className="audio-control-label">SFX</span>
+            </button>
+          </div>
           <span className="network-indicator">
             <i /> SEPOLIA · FHEVM
           </span>
@@ -564,15 +727,39 @@ export default function App() {
             </button>
           ) : (
             <button
-              className="button button-outline button-small"
+              className="button button-outline button-small wallet-connect-button"
               onClick={() => void connectWallet()}
               disabled={connecting}
             >
-              {connecting ? "Connecting…" : "Connect wallet"}
+              <span className="wallet-connect-icon" aria-hidden="true">
+                ⌑
+              </span>
+              <span className="wallet-connect-label">{connecting ? "Connecting…" : "Connect wallet"}</span>
             </button>
           )}
         </div>
       </header>
+
+      {turnNotice && (
+        <div
+          key={turnNotice.id}
+          className={`turn-notification turn-notification-${turnNotice.kind}`}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="turn-notification-icon" aria-hidden="true">
+            {turnNotice.kind === "your" ? "✦" : "⌁"}
+          </span>
+          <span>
+            <strong>{turnNotice.kind === "your" ? "YOUR TURN!" : "OPPONENT’S TURN!"}</strong>
+            <small>
+              {turnNotice.kind === "your"
+                ? "The arena is yours. Make your move."
+                : "Your rival is thinking. Stay ready."}
+            </small>
+          </span>
+        </div>
+      )}
 
       {missingContract && (
         <div className="config-banner">
@@ -603,7 +790,15 @@ export default function App() {
             {matchId.toString().padStart(4, "0")}
           </div>
           {match.status === 2 ? (
-            <section className="result-card panel">
+            <section
+              className={`result-card panel ${
+                match.winner === ZERO_ADDRESS
+                  ? "result-draw"
+                  : match.winner === walletAddress
+                    ? "result-victory"
+                    : "result-defeat"
+              }`}
+            >
               <div className="result-emblem">{match.winner === ZERO_ADDRESS ? "↔" : "✦"}</div>
               <p className="eyebrow">MATCH COMPLETE · PUBLICLY VERIFIED</p>
               <h1>
@@ -615,7 +810,7 @@ export default function App() {
               </h1>
               <p className="muted">
                 {match.winner === ZERO_ADDRESS
-                  ? "Both players used all ten attempts."
+                  ? "Both players used all five attempts."
                   : `Winner ${shortAddress(match.winner)} cracked the encrypted code.`}
               </p>
               <div className="result-stats">
@@ -661,6 +856,34 @@ export default function App() {
                 </div>
               </div>
 
+              <section className="match-hud panel" aria-label="Player turn and attempt progress">
+                <PlayerHud
+                  label="PLAYER A"
+                  address={match.playerA}
+                  attempts={match.attemptsA}
+                  isActive={match.status === 1 && match.currentTurn === match.playerA}
+                  variant="cyan"
+                />
+                <div className="match-hud-core">
+                  <span>ROOM</span>
+                  <strong>#{matchId.toString().padStart(4, "0")}</strong>
+                  <small>
+                    {match.status === 0
+                      ? "PREPARING DUEL"
+                      : match.currentTurn === match.playerA
+                        ? "PLAYER A THINKING"
+                        : "PLAYER B THINKING"}
+                  </small>
+                </div>
+                <PlayerHud
+                  label="PLAYER B"
+                  address={match.playerB === ZERO_ADDRESS ? undefined : match.playerB}
+                  attempts={match.attemptsB}
+                  isActive={match.status === 1 && match.currentTurn === match.playerB}
+                  variant="violet"
+                />
+              </section>
+
               <div className="match-layout">
                 <aside className="match-sidebar panel">
                   <div className="panel-title">
@@ -671,28 +894,6 @@ export default function App() {
                     <span>ROOM ID</span>
                     <strong>#{matchId.toString().padStart(4, "0")}</strong>
                     <button onClick={() => void navigator.clipboard.writeText(matchId.toString())}>COPY ID</button>
-                  </div>
-                  <div className="player-row">
-                    <div className="player-avatar cyan-avatar">A</div>
-                    <div className="player-details">
-                      <strong>{shortAddress(match.playerA)}</strong>
-                      <span>CODE ARCHITECT</span>
-                    </div>
-                    <span className="player-score">
-                      {match.attemptsA}
-                      <small>/10</small>
-                    </span>
-                  </div>
-                  <div className="player-row">
-                    <div className="player-avatar violet-avatar">B</div>
-                    <div className="player-details">
-                      <strong>{match.playerB === ZERO_ADDRESS ? "Awaiting rival" : shortAddress(match.playerB)}</strong>
-                      <span>{match.playerB === ZERO_ADDRESS ? "ROOM OPEN" : "CODEBREAKER"}</span>
-                    </div>
-                    <span className="player-score">
-                      {match.attemptsB}
-                      <small>/10</small>
-                    </span>
                   </div>
                   <div className="side-divider" />
                   <div className="confidential-note">
@@ -742,6 +943,7 @@ export default function App() {
                       publicClient={publicClient}
                       onSubmit={submitSecret}
                       onContinue={continueSecretValidation}
+                      onSelectionSound={(sound, symbol) => playSound(sound, symbol)}
                     />
                   )}
 
@@ -768,6 +970,8 @@ export default function App() {
                       onResolve={() => void resolvePendingGuess()}
                       onRecover={() => void recoverPrivateFeedback()}
                       pending={pendingGuess && isMyTurn}
+                      maxGuesses={MAX_GUESSES}
+                      onSelectionSound={(sound, symbol) => playSound(sound, symbol)}
                     />
                   )}
                 </section>
@@ -794,22 +998,31 @@ export default function App() {
               <div className="hero-actions">
                 <button
                   className="button button-primary button-large"
-                  onClick={() => void startMatch()}
-                  disabled={!readyForNetwork || missingContract || writing || Boolean(busy)}
+                  onClick={() => {
+                    if (readyForNetwork) void startMatch();
+                    else if (isConnected) void switchChain({ chainId: sepolia.id });
+                    else void connectWallet();
+                  }}
+                  disabled={missingContract || writing || Boolean(busy)}
                 >
-                  Start a duel <span>↗</span>
+                  PLAY NOW <span>↗</span>
                 </button>
-                {!isConnected && (
-                  <button className="button button-quiet" onClick={() => void connectWallet()} disabled={connecting}>
-                    Connect wallet
-                  </button>
-                )}
+                <a className="button button-quiet" href="#how-to-play">
+                  How to play
+                </a>
               </div>
               <div className="hero-proof">
                 <span className="proof-lock">⌑</span> NO PLAINTEXT SECRETS <i /> ZAMA FHEVM <i /> SEPOLIA TESTNET
               </div>
             </div>
             <div className="hero-art" aria-label="Encrypted VEILCODE code visualization">
+              <div className="symbol-particles" aria-hidden="true">
+                {SYMBOLS.map((symbol, index) => (
+                  <span className={`symbol-particle particle-${index + 1}`} key={`particle-${index}`}>
+                    {symbol}
+                  </span>
+                ))}
+              </div>
               <div className="art-orbit orbit-one" />
               <div className="art-orbit orbit-two" />
               <div className="art-scan scan-one" />
@@ -952,37 +1165,139 @@ export default function App() {
                 <small>Create a room or join with an invite ID.</small>
               </div>
             )}
+            {completedMatches.length > 0 && (
+              <div className="completed-history">
+                <div className="rooms-heading completed-history-heading">
+                  <div>
+                    <p className="eyebrow">YOUR RECORD</p>
+                    <h3>Completed duels</h3>
+                  </div>
+                  <span>{completedMatches.length} RECENT</span>
+                </div>
+                <div className="completed-match-list">
+                  {completedMatches.map((record) => {
+                    const isDraw = record.winner.toLowerCase() === ZERO_ADDRESS;
+                    const didWin = record.winner.toLowerCase() === walletAddress?.toLowerCase();
+                    const attempts =
+                      walletAddress?.toLowerCase() === record.playerA.toLowerCase()
+                        ? record.attemptsA
+                        : record.attemptsB;
+                    const outcome = isDraw ? "DRAW" : didWin ? "VICTORY" : "DEFEAT";
+                    return (
+                      <button
+                        className={`completed-match-card ${isDraw ? "completed-match-draw" : didWin ? "completed-match-win" : "completed-match-loss"}`}
+                        key={record.matchId}
+                        onClick={() => void openCompletedMatch(record.matchId)}
+                      >
+                        <span className="completed-match-status">{outcome}</span>
+                        <span className="completed-match-room">
+                          ROOM #{record.matchId.padStart(4, "0")}
+                          <small>
+                            {shortAddress(record.playerA)} VS {shortAddress(record.playerB)}
+                          </small>
+                        </span>
+                        <span className="completed-match-stats">
+                          {attempts}/{MAX_GUESSES} MOVES
+                          <small>{new Date(record.completedAt * 1000).toLocaleDateString()}</small>
+                        </span>
+                        <span className="completed-match-open" aria-hidden="true">
+                          ↗
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </section>
 
-          <section className="how-section">
+          <section className="how-section tutorial-section" id="how-to-play">
             <div className="how-intro">
-              <p className="eyebrow">THE ADVANTAGE OF FHE</p>
+              <p className="eyebrow">YOUR FIELD GUIDE</p>
               <h2>
-                Play the game.
+                Five moves to
                 <br />
-                <span>Not the chain.</span>
+                <span>outthink the chain.</span>
               </h2>
+              <p className="tutorial-lede">
+                No blockchain experience needed. Just read the clues, think ahead, and protect your code.
+              </p>
             </div>
-            <div className="how-steps">
-              <div className="how-step">
-                <span>01</span>
-                <div className="step-icon">◇</div>
-                <h3>Lock your code</h3>
-                <p>Your four symbols are encrypted in your browser before the transaction is sent.</p>
+            <div className="tutorial-grid">
+              <article className="tutorial-card">
+                <span className="tutorial-number">01 / ROOM</span>
+                <div className="step-icon">⌂</div>
+                <h3>Create or join a room</h3>
+                <p>Create a duel and share its match ID, or join a room your rival has opened.</p>
+              </article>
+              <article className="tutorial-card tutorial-card-violet">
+                <span className="tutorial-number">02 / SEAL</span>
+                <div className="step-icon violet-step">⌑</div>
+                <h3>Choose your secret</h3>
+                <p>Pick four unique shapes. Your browser encrypts the code before it reaches the chain.</p>
+              </article>
+              <article className="tutorial-card">
+                <span className="tutorial-number">03 / DECODE</span>
+                <div className="step-icon">⌁</div>
+                <h3>Guess their code</h3>
+                <p>Take turns choosing four unique shapes. Each guess is encrypted for onchain evaluation.</p>
+              </article>
+              <article className="tutorial-card tutorial-card-orange">
+                <span className="tutorial-number">04 / READ</span>
+                <div className="step-icon orange-step">◉</div>
+                <h3>Read your private clues</h3>
+                <p>Three encrypted counts tell only you how close your guess came.</p>
+              </article>
+              <article className="tutorial-card tutorial-card-violet">
+                <span className="tutorial-number">05 / WIN</span>
+                <div className="step-icon violet-step">✦</div>
+                <h3>Crack it in five</h3>
+                <p>Solve the code before using your five guesses. If both players run out, the duel draws.</p>
+              </article>
+            </div>
+            <div className="feedback-lesson">
+              <div className="feedback-example">
+                <span className="tutorial-number">EXAMPLE GUESS</span>
+                <div className="example-code" aria-label="Example guess symbols">
+                  {["✧", "✦", "◉", "◈"].map((symbol, index) => (
+                    <b key={`example-${index}`}>{symbol}</b>
+                  ))}
+                </div>
+                <small>YOUR GUESS IS NEVER PUBLICLY REVEALED</small>
               </div>
-              <div className="step-connector" />
-              <div className="how-step">
-                <span>02</span>
-                <div className="step-icon violet-step">⌁</div>
-                <h3>Make your guess</h3>
-                <p>The contract compares ciphertexts homomorphically. No reveal, no workaround.</p>
+              <div className="feedback-legend">
+                <div className="legend-item legend-exact">
+                  <b>1</b>
+                  <span>
+                    <strong>EXACT</strong>Right shape, right slot.
+                  </span>
+                </div>
+                <div className="legend-item legend-misplaced">
+                  <b>2</b>
+                  <span>
+                    <strong>MISPLACED</strong>Right shape, other slot.
+                  </span>
+                </div>
+                <div className="legend-item legend-wrong">
+                  <b>1</b>
+                  <span>
+                    <strong>WRONG</strong>Shape isn’t in the code.
+                  </span>
+                </div>
+                <p className="private-feedback-note">
+                  🔒 These example counts are returned as encrypted values. Only the player who guessed can decrypt
+                  their feedback.
+                </p>
               </div>
-              <div className="step-connector" />
-              <div className="how-step">
-                <span>03</span>
-                <div className="step-icon">◉</div>
-                <h3>Decrypt your clue</h3>
-                <p>Only your wallet can decrypt exact and misplaced matches. The outcome is verifiable.</p>
+            </div>
+            <div className="confidentiality-card">
+              <span className="lock-icon">⌑</span>
+              <div>
+                <strong>The chain computes. It never sees your strategy.</strong>
+                <p>
+                  Zama FHEVM compares encrypted symbols onchain. Only the solved/not-solved result is publicly verified;
+                  your secret and private clue counts stay shielded.
+                </p>
               </div>
             </div>
           </section>
@@ -1021,6 +1336,42 @@ export default function App() {
   );
 }
 
+function PlayerHud({
+  label,
+  address,
+  attempts,
+  isActive,
+  variant,
+}: {
+  label: string;
+  address?: Address;
+  attempts: number;
+  isActive: boolean;
+  variant: "cyan" | "violet";
+}) {
+  return (
+    <div className={`hud-player hud-player-${variant} ${isActive ? "hud-player-active" : ""}`}>
+      <span className="hud-player-emblem">{label === "PLAYER A" ? "A" : "B"}</span>
+      <div className="hud-player-info">
+        <span className="hud-player-label">
+          {label}
+          {isActive ? " · ACTIVE" : ""}
+        </span>
+        <strong>{address ? shortAddress(address) : "Awaiting rival"}</strong>
+        <div className="hud-attempts" aria-label={`${attempts} of ${MAX_GUESSES} attempts used`}>
+          {Array.from({ length: MAX_GUESSES }, (_, index) => (
+            <i className={index < attempts ? "hud-attempt-used" : ""} key={index} />
+          ))}
+        </div>
+      </div>
+      <span className="hud-player-score">
+        {attempts}
+        <small>/{MAX_GUESSES}</small>
+      </span>
+    </div>
+  );
+}
+
 function SecretSetup({
   contractAddress: configuredAddress,
   walletAddress,
@@ -1031,6 +1382,7 @@ function SecretSetup({
   publicClient,
   onSubmit,
   onContinue,
+  onSelectionSound,
 }: {
   contractAddress?: Address;
   walletAddress?: Address;
@@ -1041,6 +1393,7 @@ function SecretSetup({
   publicClient?: ReturnType<typeof usePublicClient>;
   onSubmit: () => void;
   onContinue: () => void;
+  onSelectionSound: (sound: "select" | "remove" | "complete", symbol: number) => void;
 }) {
   const [submitted, setSubmitted] = useState(false);
   const [ready, setReady] = useState(false);
@@ -1080,6 +1433,9 @@ function SecretSetup({
   }, [configuredAddress, matchId, publicClient, walletAddress, busy]);
 
   const toggle = (symbol: number) => {
+    const removing = secret.includes(symbol);
+    if (!removing && secret.length >= 4) return;
+    onSelectionSound(removing ? "remove" : secret.length === 3 ? "complete" : "select", symbol);
     setSecret((selected) =>
       selected.includes(symbol)
         ? selected.filter((item) => item !== symbol)
@@ -1159,7 +1515,7 @@ function SecretSetup({
             key={symbol}
             onClick={() => toggle(index)}
             aria-label={`Select symbol ${index + 1}`}
-            disabled={Boolean(busy)}
+            disabled={Boolean(busy) || (!secret.includes(index) && secret.length >= 4)}
           >
             <span>{symbol}</span>
             <small>0{index + 1}</small>
@@ -1180,7 +1536,9 @@ function SecretSetup({
       >
         Encrypt &amp; lock code <span>↗</span>
       </button>
-      <p className="small-note">You’ll confirm one wallet transaction. Your code itself is never sent as plaintext.</p>
+      <p className="small-note">
+        Confirm the encrypted-secret transaction and its onchain validity check. Your code is never sent as plaintext.
+      </p>
     </div>
   );
 }
@@ -1199,6 +1557,8 @@ function BattlePanel({
   onResolve,
   onRecover,
   pending,
+  maxGuesses,
+  onSelectionSound,
 }: {
   isParticipant: boolean;
   isMyTurn: boolean;
@@ -1213,10 +1573,15 @@ function BattlePanel({
   onResolve: () => void;
   onRecover: () => void;
   pending: boolean;
+  maxGuesses: number;
+  onSelectionSound: (sound: "select" | "remove" | "complete", symbol: number) => void;
 }) {
   const [pendingCheck, setPendingCheck] = useState(false);
-  const remaining = Math.max(0, 10 - attempts);
+  const remaining = Math.max(0, maxGuesses - attempts);
   const toggle = (symbol: number) => {
+    const removing = guess.includes(symbol);
+    if (!removing && guess.length >= 4) return;
+    onSelectionSound(removing ? "remove" : guess.length === 3 ? "complete" : "select", symbol);
     setGuess((selected) =>
       selected.includes(symbol)
         ? selected.filter((item) => item !== symbol)
@@ -1258,15 +1623,20 @@ function BattlePanel({
                     <b key={`${row.attempt}-${index}`}>{SYMBOLS[symbol]}</b>
                   ))}
                 </div>
-                <div className="feedback-chip">
+                <div className="feedback-chip feedback-chip-exact">
                   <i className="exact-dot" />
-                  <strong>{row.exact ?? "—"}</strong>
+                  <strong className="feedback-number">{row.exact ?? "—"}</strong>
                   <span>EXACT</span>
                 </div>
-                <div className="feedback-chip">
+                <div className="feedback-chip feedback-chip-misplaced">
                   <i className="wrong-dot" />
-                  <strong>{row.wrong ?? "—"}</strong>
+                  <strong className="feedback-number">{row.misplaced ?? "—"}</strong>
                   <span>MISPLACED</span>
+                </div>
+                <div className="feedback-chip feedback-chip-wrong">
+                  <i className="absent-dot" />
+                  <strong className="feedback-number">{row.wrong ?? "—"}</strong>
+                  <span>WRONG</span>
                 </div>
               </div>
             ))}
@@ -1280,11 +1650,13 @@ function BattlePanel({
         <div className="history-footer">
           <span>OPPONENT’S ATTEMPTS</span>
           <div>
-            {Array.from({ length: 10 }, (_, i) => (
+            {Array.from({ length: maxGuesses }, (_, i) => (
               <i className={i < opponentAttempts ? "attempt-used" : ""} key={i} />
             ))}
           </div>
-          <strong>{opponentAttempts}/10</strong>
+          <strong>
+            {opponentAttempts}/{maxGuesses}
+          </strong>
         </div>
       </section>
 
@@ -1324,7 +1696,7 @@ function BattlePanel({
               key={symbol}
               onClick={() => toggle(index)}
               aria-label={`Guess symbol ${index + 1}`}
-              disabled={!isMyTurn || Boolean(busy) || !isParticipant}
+              disabled={!isMyTurn || Boolean(busy) || !isParticipant || (!guess.includes(index) && guess.length >= 4)}
             >
               <span>{symbol}</span>
               <small>0{index + 1}</small>

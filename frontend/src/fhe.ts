@@ -9,6 +9,20 @@ declare global {
 }
 
 let instancePromise: Promise<FhevmInstance> | undefined;
+let userDecryptSession:
+  | {
+      sessionKey: string;
+      keypair: ReturnType<FhevmInstance["generateKeypair"]>;
+      signature: string;
+      startTimestamp: number;
+      durationDays: number;
+      expiresAt: number;
+    }
+  | undefined;
+
+export function clearUserDecryptSession() {
+  userDecryptSession = undefined;
+}
 
 export function getFheInstance(): Promise<FhevmInstance> {
   const network = window.ethereum;
@@ -59,49 +73,68 @@ export async function decryptFeedback(
   contractAddress: string,
   userAddress: string,
   exactHandle: `0x${string}`,
+  misplacedHandle: `0x${string}`,
   wrongHandle: `0x${string}`,
 ) {
   if (!window.ethereum) throw new Error("A browser wallet is required for private decryption.");
   const instance = await getFheInstance();
-  const provider = new BrowserProvider(window.ethereum);
-  const signer = await provider.getSigner(userAddress);
-  const keypair = instance.generateKeypair();
-  const startTimestamp = Math.floor(Date.now() / 1000);
-  const durationDays = 1;
-  const request = instance.createEIP712(keypair.publicKey, [contractAddress], startTimestamp, durationDays);
-  const signature = await signer.signTypedData(
-    request.domain,
-    {
-      UserDecryptRequestVerification: [
-        { name: "publicKey", type: "bytes" },
-        { name: "contractAddresses", type: "address[]" },
-        { name: "startTimestamp", type: "uint256" },
-        { name: "durationDays", type: "uint256" },
-        { name: "extraData", type: "bytes" },
-      ],
-    },
-    request.message,
-  );
+  const sessionKey = `${instance.config.chainId}:${contractAddress.toLowerCase()}:${userAddress.toLowerCase()}`;
+  const now = Math.floor(Date.now() / 1000);
+  if (!userDecryptSession || userDecryptSession.sessionKey !== sessionKey || now >= userDecryptSession.expiresAt - 60) {
+    clearUserDecryptSession();
+    const provider = new BrowserProvider(window.ethereum);
+    const signer = await provider.getSigner(userAddress);
+    const keypair = instance.generateKeypair();
+    const startTimestamp = now;
+    const durationDays = 1;
+    const request = instance.createEIP712(keypair.publicKey, [contractAddress], startTimestamp, durationDays);
+    const signature = await signer.signTypedData(
+      request.domain,
+      {
+        UserDecryptRequestVerification: [
+          { name: "publicKey", type: "bytes" },
+          { name: "contractAddresses", type: "address[]" },
+          { name: "startTimestamp", type: "uint256" },
+          { name: "durationDays", type: "uint256" },
+          { name: "extraData", type: "bytes" },
+        ],
+      },
+      request.message,
+    );
+    userDecryptSession = {
+      sessionKey,
+      keypair,
+      signature,
+      startTimestamp,
+      durationDays,
+      expiresAt: startTimestamp + durationDays * 24 * 60 * 60,
+    };
+  }
+  const session = userDecryptSession;
   const values = await instance.userDecrypt(
     [
       { handle: exactHandle, contractAddress },
+      { handle: misplacedHandle, contractAddress },
       { handle: wrongHandle, contractAddress },
     ],
-    keypair.privateKey,
-    keypair.publicKey,
-    signature,
+    session.keypair.privateKey,
+    session.keypair.publicKey,
+    session.signature,
     [contractAddress],
     userAddress,
-    startTimestamp,
-    durationDays,
+    session.startTimestamp,
+    session.durationDays,
   );
   const exact = values[exactHandle];
+  const misplaced = values[misplacedHandle];
   const wrong = values[wrongHandle];
-  if (
-    (typeof exact !== "bigint" && typeof exact !== "number" && typeof exact !== "string") ||
-    (typeof wrong !== "bigint" && typeof wrong !== "number" && typeof wrong !== "string")
-  ) {
+  const isNumericFeedback = (value: unknown) =>
+    (typeof value === "bigint" || typeof value === "number" || typeof value === "string") &&
+    Number.isFinite(Number(value)) &&
+    Number(value) >= 0 &&
+    Number(value) <= 4;
+  if (!isNumericFeedback(exact) || !isNumericFeedback(misplaced) || !isNumericFeedback(wrong)) {
     throw new Error("The Relayer returned unexpected private feedback values.");
   }
-  return { exact: Number(exact), wrong: Number(wrong) };
+  return { exact: Number(exact), misplaced: Number(misplaced), wrong: Number(wrong) };
 }

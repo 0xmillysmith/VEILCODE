@@ -13,7 +13,7 @@ contract VEILCODE is ZamaEthereumConfig {
     /// @notice Number of selectable symbols.
     uint8 public constant SYMBOL_COUNT = 6;
     /// @notice Maximum valid guesses per player.
-    uint8 public constant MAX_GUESSES = 10;
+    uint8 public constant MAX_GUESSES = 5;
 
     enum MatchStatus {
         Open,
@@ -39,6 +39,7 @@ contract VEILCODE is ZamaEthereumConfig {
         ebool pendingGuessValidity;
         ebool pendingGuessSolved;
         euint8 pendingExact;
+        euint8 pendingMisplaced;
         euint8 pendingWrong;
     }
 
@@ -53,6 +54,8 @@ contract VEILCODE is ZamaEthereumConfig {
     mapping(uint256 matchId => mapping(address player => bool ready)) public secretReady;
     mapping(uint256 matchId => mapping(address player => mapping(uint8 attempt => euint8 value)))
         private _exactFeedback;
+    mapping(uint256 matchId => mapping(address player => mapping(uint8 attempt => euint8 value)))
+        private _misplacedFeedback;
     mapping(uint256 matchId => mapping(address player => mapping(uint8 attempt => euint8 value)))
         private _wrongFeedback;
 
@@ -216,10 +219,16 @@ contract VEILCODE is ZamaEthereumConfig {
         address opponent = _opponent(game, msg.sender);
         if (!secretReady[matchId][opponent]) revert SecretNotReady();
 
-        (ebool valid, euint8 exact, euint8 wrong) = _computeFeedback(game, opponent, encryptedGuess, inputProof);
+        (ebool valid, euint8 exact, euint8 misplaced, euint8 wrong) = _computeFeedback(
+            game,
+            opponent,
+            encryptedGuess,
+            inputProof
+        );
         game.pendingGuessValidity = FHE.makePubliclyDecryptable(valid);
         game.pendingGuessSolved = FHE.makePubliclyDecryptable(FHE.eq(exact, CODE_LENGTH));
         game.pendingExact = FHE.allowThis(exact);
+        game.pendingMisplaced = FHE.allowThis(misplaced);
         game.pendingWrong = FHE.allowThis(wrong);
         game.pendingGuess = true;
     }
@@ -242,6 +251,7 @@ contract VEILCODE is ZamaEthereumConfig {
         if (valid) {
             uint8 attempt = _attempts(game, guesser);
             _exactFeedback[matchId][guesser][attempt] = FHE.allow(game.pendingExact, guesser);
+            _misplacedFeedback[matchId][guesser][attempt] = FHE.allow(game.pendingMisplaced, guesser);
             _wrongFeedback[matchId][guesser][attempt] = FHE.allow(game.pendingWrong, guesser);
             _setAttempts(game, guesser, attempt + 1);
             emit GuessResolved(matchId, guesser);
@@ -261,6 +271,7 @@ contract VEILCODE is ZamaEthereumConfig {
         game.pendingGuessValidity = ebool.wrap(bytes32(0));
         game.pendingGuessSolved = ebool.wrap(bytes32(0));
         game.pendingExact = euint8.wrap(bytes32(0));
+        game.pendingMisplaced = euint8.wrap(bytes32(0));
         game.pendingWrong = euint8.wrap(bytes32(0));
     }
 
@@ -341,16 +352,21 @@ contract VEILCODE is ZamaEthereumConfig {
     /// @param player The caller's address.
     /// @param attempt The zero-based guess attempt.
     /// @return exact The encrypted count of correct-position symbols.
-    /// @return wrong The encrypted count of correct symbols in wrong positions.
+    /// @return misplaced The encrypted count of correct symbols in wrong positions.
+    /// @return wrong The encrypted count of guessed symbols absent from the secret.
     function getFeedback(
         uint256 matchId,
         address player,
         uint8 attempt
-    ) external view returns (euint8 exact, euint8 wrong) {
+    ) external view returns (euint8 exact, euint8 misplaced, euint8 wrong) {
         MatchData storage game = _getMatch(matchId);
         _requireParticipant(game, msg.sender);
         if (player != msg.sender || !(attempt < _attempts(game, player))) revert InvalidMatchState();
-        return (_exactFeedback[matchId][player][attempt], _wrongFeedback[matchId][player][attempt]);
+        return (
+            _exactFeedback[matchId][player][attempt],
+            _misplacedFeedback[matchId][player][attempt],
+            _wrongFeedback[matchId][player][attempt]
+        );
     }
 
     function _storeSecret(MatchData storage game, address player, euint8[4] memory secret) private {
@@ -365,7 +381,7 @@ contract VEILCODE is ZamaEthereumConfig {
         address opponent,
         externalEuint8[4] calldata encryptedGuess,
         bytes calldata inputProof
-    ) private returns (ebool valid, euint8 exact, euint8 wrong) {
+    ) private returns (ebool valid, euint8 exact, euint8 misplaced, euint8 wrong) {
         (euint8[4] memory guess, ebool isValid) = _decodeGuess(encryptedGuess, inputProof);
         valid = isValid;
         exact = FHE.asEuint8(0);
@@ -377,7 +393,8 @@ contract VEILCODE is ZamaEthereumConfig {
             totalMatches = FHE.add(totalMatches, positionMatches);
         }
 
-        wrong = FHE.sub(totalMatches, exact);
+        misplaced = FHE.sub(totalMatches, exact);
+        wrong = FHE.sub(FHE.asEuint8(CODE_LENGTH), totalMatches);
     }
 
     function _decodeGuess(

@@ -16,6 +16,6 @@ export const gameAbi = parseAbi([
   "function getSecretValidation(uint256 matchId, address player) view returns (bytes32)",
   "function getPendingGuessValidation(uint256 matchId) view returns (bytes32 validity, bytes32 solved)",
   "function hasPendingGuess(uint256 matchId) view returns (bool pending)",
-  "function getFeedback(uint256 matchId, address player, uint8 attempt) view returns (bytes32 exact, bytes32 wrong)",
+  "function getFeedback(uint256 matchId, address player, uint8 attempt) view returns (bytes32 exact, bytes32 misplaced, bytes32 wrong)",
   "event MatchCreated(uint256 indexed matchId, address indexed creator)",
 ]);
